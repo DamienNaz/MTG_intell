@@ -1,0 +1,7 @@
+pandas
+requests
+pymongo
+python-dotenv
+certifi
+ijson
+pyarrow
