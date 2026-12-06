@@ -9,6 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pymongo import ASCENDING, DESCENDING
 
 from backend.database import client, db
+from backend.etl.analytics import history_analytics, opportunities, overview
 
 
 # ============================================================
@@ -139,6 +140,45 @@ def market_overview():
     }
 
 
+@app.get("/api/market/insights")
+def market_insights():
+    """Detailed overview: collection/rareness averages and expensive cards."""
+    products = list(db.products.find({}, {"_id": 0}))
+    prices = list(db.current_prices.find({}, {"_id": 0}))
+    latest = db.current_prices.find_one({}, {"_id": 0, "date": 1}, sort=[("date", DESCENDING)])
+    return overview(products, prices, latest.get("date") if latest else None)
+
+
+@app.get("/api/market/opportunities")
+def market_opportunities(
+    budget: Optional[float] = Query(None, ge=0),
+    set_name: Optional[str] = None,
+    rarity: Optional[str] = None,
+    limit: int = Query(20, ge=1, le=100),
+):
+    """Rank low-price cards below both trend and their 30-day average."""
+    filters = {}
+    if set_name:
+        filters["set_name"] = set_name
+    if rarity:
+        filters["rarity"] = rarity.lower()
+    products = list(db.products.find(filters, {"_id": 0}))
+    prices = list(db.current_prices.find({}, {"_id": 0}))
+    price_by_id = {item["idProduct"]: item for item in prices}
+    merged = [{**product, **price_by_id.get(product["idProduct"], {})} for product in products]
+    return {"currency": "EUR", "budget": budget, "items": opportunities(merged, budget)[:limit]}
+
+
+@app.get("/api/cards/{product_id}/analytics")
+def card_analytics(product_id: int):
+    """Technical indicators calculated from the available daily snapshots."""
+    product = db.products.find_one({"idProduct": product_id}, {"_id": 0, "cardmarket_name": 1})
+    if not product:
+        raise HTTPException(status_code=404, detail="Card not found")
+    records = list(db.price_history.find({"p": product_id}, {"_id": 0}))
+    return {"idProduct": product_id, "name": product["cardmarket_name"], "currency": "EUR", **history_analytics(records, product_id)}
+
+
 # ============================================================
 # CARD EXPLORER
 # ============================================================
@@ -152,6 +192,12 @@ def get_cards(
     ),
 
     set_name: Optional[str] = None,
+
+    edition: Optional[str] = None,
+
+    year: Optional[int] = Query(None, ge=1993, le=2100),
+
+    finish: Optional[str] = None,
 
     rarity: Optional[str] = None,
 
@@ -200,6 +246,18 @@ def get_cards(
 
     if set_name:
         filters["set_name"] = set_name
+
+    if edition:
+        filters["set"] = edition.lower()
+
+    if finish:
+        filters["finishes"] = finish.lower()
+
+    if year:
+        filters["released_at"] = {
+            "$gte": f"{year:04d}-01-01",
+            "$lt": f"{year + 1:04d}-01-01",
+        }
 
     if rarity:
         filters["rarity"] = rarity.lower()
@@ -294,6 +352,45 @@ def get_cards(
             }
         })
 
+    # Price sorts should never surface unavailable prices first.
+    if sort_by in {"price", "foil_price"}:
+        pipeline.append({
+            "$match": {
+                f"prices.{sort_field.split('.', 1)[1]}": {
+                    "$type": "number"
+                }
+            }
+        })
+
+    # Star Trek cards should follow their collector number instead of the
+    # alphabetical Cardmarket product name.  ``collector_number`` is stored
+    # as text because some cards use values such as ``12a`` or ``12b``; the
+    # numeric prefix keeps 2 before 10 while the raw value resolves ties.
+    if star_trek:
+        pipeline.append({
+            "$addFields": {
+                "collector_number_match": {
+                    "$regexFind": {
+                        "input": {"$ifNull": ["$collector_number", ""]},
+                        "regex": "^[0-9]+"
+                    }
+                }
+            }
+        })
+        pipeline.append({
+            "$addFields": {
+                "collector_number_numeric": {
+                    "$convert": {
+                        "input": "$collector_number_match.match",
+                        "to": "int",
+                        "onError": 999999,
+                        "onNull": 999999
+                    }
+                }
+            }
+        })
+        sort_field = "collector_number_numeric"
+
     pipeline.append({
 
         "$facet": {
@@ -307,6 +404,7 @@ def get_cards(
                 {
                     "$sort": {
                         sort_field: sort_direction,
+                        **({"collector_number": sort_direction} if star_trek else {}),
                         "idProduct": 1
                     }
                 },
@@ -322,6 +420,8 @@ def get_cards(
                 {
                     "$project": {
                         "_id": 0,
+                        "collector_number_match": 0,
+                        "collector_number_numeric": 0,
                         "prices._id": 0
                     }
                 }
@@ -486,7 +586,7 @@ def market_movers(
     period: int = Query(
         7,
         ge=1,
-        le=30
+        le=90
     ),
 
     direction: str = "gainers",
@@ -505,11 +605,11 @@ def market_movers(
     )
 ):
 
-    if period not in [1, 7, 30]:
+    if period not in [1, 7, 30, 90]:
 
         raise HTTPException(
             status_code=400,
-            detail="Period must be 1, 7 or 30"
+            detail="Period must be 1, 7, 30 or 90"
         )
 
     if direction not in ["gainers", "losers"]:
@@ -518,6 +618,88 @@ def market_movers(
             status_code=400,
             detail="Invalid direction"
         )
+
+    if period == 90:
+        latest = db.current_prices.find_one(
+            {"trend": {"$type": "number"}},
+            {"_id": 0, "date": 1},
+            sort=[("date", DESCENDING)]
+        )
+
+        if not latest:
+            return {
+                "period": period,
+                "direction": direction,
+                "foil": foil,
+                "currency": "EUR",
+                "method": "historical_snapshot",
+                "items": []
+            }
+
+        cutoff = latest["date"] - timedelta(days=90)
+        price_field = "trend-foil" if foil else "trend"
+        history_field = "tf" if foil else "t"
+        sort_direction = -1 if direction == "gainers" else 1
+        change_filter = {"$gt": 0} if direction == "gainers" else {"$lt": 0}
+
+        pipeline = [
+            {"$match": {price_field: {"$gte": min_price}}},
+            {"$lookup": {
+                "from": "price_history",
+                "let": {"product_id": "$idProduct"},
+                "pipeline": [
+                    {"$match": {"$expr": {"$and": [
+                        {"$eq": ["$p", "$$product_id"]},
+                        {"$lte": ["$d", cutoff]},
+                        {"$ne": [f"${history_field}", None]}
+                    ]}}},
+                    {"$sort": {"d": -1}},
+                    {"$limit": 1}
+                ],
+                "as": "history"
+            }},
+            {"$unwind": "$history"},
+            {"$addFields": {
+                "reference_price": f"$history.{history_field}",
+                "current_price": f"${price_field}",
+                "change_pct": {"$multiply": [
+                    {"$divide": [
+                        {"$subtract": [f"${price_field}", f"$history.{history_field}"]},
+                        f"$history.{history_field}"
+                    ]},
+                    100
+                ]}
+            }},
+            {"$match": {"change_pct": change_filter}},
+            {"$sort": {"change_pct": sort_direction, "idProduct": 1}},
+            {"$limit": limit},
+            {"$lookup": {
+                "from": "products",
+                "localField": "idProduct",
+                "foreignField": "idProduct",
+                "as": "product"
+            }},
+            {"$unwind": "$product"},
+            {"$project": {
+                "_id": 0,
+                "idProduct": 1,
+                "name": "$product.cardmarket_name",
+                "set_name": "$product.set_name",
+                "image_uri": "$product.image_uri",
+                "current_price": 1,
+                "reference_price": 1,
+                "change_pct": {"$round": ["$change_pct", 2]}
+            }}
+        ]
+
+        return {
+            "period": period,
+            "direction": direction,
+            "foil": foil,
+            "currency": "EUR",
+            "method": "historical_snapshot",
+            "items": list(db.current_prices.aggregate(pipeline))
+        }
 
     # Until sufficient daily history is available,
     # use Cardmarket rolling price averages.
