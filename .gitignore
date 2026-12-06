@@ -1,13 +1,28 @@
+# Credentials
 .env
+.env.*
+!.env.example
+
+# Python
 .venv/
+venv/
 __pycache__/
 *.pyc
 
-data/raw/
-data/processed/
-data/historical/
+# Data
+data/
+*.db
+*.sqlite
+*.sqlite3
 
+# Frontend
 node_modules/
 .next/
+dist/
 
+# IDE
 .vscode/
+.idea/
+
+# Logs
+*.log
