@@ -5,3 +5,5 @@ python-dotenv
 certifi
 ijson
 pyarrow
+fastapi
+uvicorn[standard]
