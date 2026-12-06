@@ -1,0 +1,51 @@
+name: MTG Market Daily Update
+
+on:
+  schedule:
+    - cron: "15 12 * * *"
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mtg-daily-etl
+  cancel-in-progress: false
+
+jobs:
+  update-market:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      MONGODB_URI: ${{ secrets.MONGODB_URI }}
+      MONGODB_DATABASE: ${{ secrets.MONGODB_DATABASE }}
+      PYTHONUNBUFFERED: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Generate weekly cache key
+        id: week
+        run: echo "key=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Scryfall metadata
+        uses: actions/cache@v4
+        with:
+          path: data/raw/scryfall_metadata.json
+          key: scryfall-${{ steps.week.outputs.key }}
+
+      - name: Run ETL pipeline
+        run: python backend/etl/pipeline.py
